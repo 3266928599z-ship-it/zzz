@@ -1,0 +1,1 @@
+FR10 V6 meshes: FAIR-INNOVATION/frcobot_ros, frcobot_description/meshes/fr10v6/collision at 04b24d4a178a250c5d1411e8124a22d51cec8500, Apache 2.0. TCP250: local illustrative geometry.
