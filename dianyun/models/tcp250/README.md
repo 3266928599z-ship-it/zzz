@@ -2,7 +2,7 @@
 
 > **未实现**　焊枪挂载、尖端跟随和碰撞检查尚未接入 dianyun。现有工具 1 标定记录和轨迹控制逻辑未改动。
 
-[STEP 模型](TCP250.step) · [STL 网格](TCP250.stl) · [生成脚本](build.py) · [接入方案](../workcell/布局与工件调姿.md)
+[STEP 模型](TCP250.step) · [STL 网格](TCP250.stl) · [生成脚本](build.py) · [接入方案](../workcell/01-工作站常驻布局.md)
 
 仅用于离线显示。依据 [zzz 标定记录](https://github.com/3266928599z-ship-it/zzz/blob/d5e0b066d6e3c1fc00588ad61031209f070f0ede/docs/calibration/README.md) 中的工具 1（hik）。记录给出了尖端位姿，未确认实际工具外形或当前控制器参数。
 
