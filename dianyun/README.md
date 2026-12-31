@@ -1,5 +1,7 @@
 # dianyun
 
+> **工作站功能尚未实现。** [FR10 模型](models/frcobot_description/)和[工作台模型](models/workcell/)仅供后续开发。软件尚未支持机械臂与工作台同场显示、工件贴台调姿及工作站碰撞检查。详见[代码修改方案](models/workcell/布局与工件调姿.md)。
+
 基于 Qt、PCL、OpenCascade 和海康工业相机 SDK 的三维工件处理软件。目前版本重点实现了 STEP CAD 模型与不完整扫描点云之间的全自动刚体匹配。
 
 ## 当前功能
