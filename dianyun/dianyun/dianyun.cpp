@@ -1,9 +1,14 @@
 #include "dianyun.h"
 #include "ui_dianyun.h"
+#include "WorkspaceUi.h"
+#include <vtkCamera.h>
 
 #include "PoseMath.h"
 #include "WeldPathPlanner.h"
 
+#include <QDockWidget>
+#include <QScrollArea>
+#include <QToolButton>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHeaderView>
@@ -27,6 +32,11 @@
 #include <vtkRendererCollection.h>
 #include <vtkSmartPointer.h>
 
+#include "WorkpiecePlacement.h"
+#include "OfflineSimulation.h"
+#include <BRepPrimAPI_MakeBox.hxx>
+#include <STEPControl_Writer.hxx>
+#include <QTemporaryDir>
 #include <Eigen/Core>
 
 #include <algorithm>
@@ -87,6 +97,7 @@ dianyun::dianyun(QWidget* parent)
 
     initializeViewers();
     m_visualization.setViewers(m_cadViewer, m_scanViewer);
+    station = new cell::Workcell(m_cadViewer, stationPanel);
 
     m_renderTimer = new QTimer(this);
     connect(m_renderTimer, &QTimer::timeout,
@@ -117,7 +128,76 @@ dianyun::dianyun(QWidget* parent)
     setupRobotWorker();
     setupScanController();
     setupPathController();
+    setupPlacement();
+    auto optimization=new QTextBrowser;
+    optimization->setObjectName("optimizationResults");
+    optimization->setOpenExternalLinks(false);
+    ui->logTabs->addTab(optimization,tr("优化结果"));
+    simulation = new cell::Simulation(station,m_cadViewer.get(),m_cadModel,m_seams,
+        [this]{ return editor->pose(); },planPanel,playPanel,planMenu,simMenu,optimization);
+    if (QCoreApplication::arguments().contains("--offline-check"))
+        QCoreApplication::instance()->setProperty("pathCheck",simulation->check());
 
+    if (QCoreApplication::arguments().contains("--offline-check") &&
+        QCoreApplication::arguments().contains("--layout-check")) {
+        QTimer::singleShot(400,this,&dianyun::checkLayout);
+    } else if (QCoreApplication::arguments().contains("--offline-check") &&
+        QCoreApplication::arguments().contains("--render-check")) {
+        QTimer::singleShot(600,this,[this] {
+            auto view = ui->widget->findChild<QVTKOpenGLNativeWidget*>();
+            if (!view || !view->isValid()) { QCoreApplication::exit(24); return; }
+            if (QCoreApplication::arguments().contains("--weld-fixture")) {
+                runWeldFixture();
+                return;
+            }
+            beginPlacement(m_cadModel,false);
+            const QImage before=view->grabFramebuffer();
+            auto mesh=m_cadViewer->getCloudActorMap()->at("mesh_model").actor;
+            double x=mesh->GetMatrix()->GetElement(0,3);
+            editor->nudgeForCheck();
+            const QImage after=view->grabFramebuffer();
+            bool moved=std::abs(mesh->GetMatrix()->GetElement(0,3)-x-180)<.001;
+            editor->end(false);
+            if (!moved || before.isNull() || before==after) { QCoreApplication::exit(25); return; }
+            // Exercise the actual button, dialog and interactor, including a pending replacement.
+            auto candidate=m_cadModel;
+            beginPlacement(candidate,true);
+            auto answer=[this](QMessageBox::StandardButton button) {
+                QTimer::singleShot(50,this,[this,button] {
+                    if (auto dialog=findChild<QMessageBox*>()) dialog->button(button)->click();
+                });
+                ui->btnNewSeam->click();
+            };
+            answer(QMessageBox::Cancel);
+            if (!editor->active || m_seams.size()!=1) { QCoreApplication::exit(26); return; }
+            answer(QMessageBox::Yes);
+            if (editor->active || m_state!=STATE_PICK_FACE_A || !m_seams.empty()) {
+                QCoreApplication::exit(27); return;
+            }
+            ui->btnCancel->click();
+            ui->btnNewSeam->click();
+            if (m_state!=STATE_PICK_FACE_A) { QCoreApplication::exit(28); return; }
+            auto window=m_cadViewer->getRenderWindow();
+            auto renderer=window->GetRenderers()->GetFirstRenderer();
+            m_cadViewer->setCameraPosition(200,-240,260,200,0,20,0,0,1);
+            renderer->ResetCameraClippingRange();
+            window->Render();
+            auto click=[&](double y,double z) {
+                renderer->SetWorldPoint(200,y,z,1);
+                renderer->WorldToDisplay();
+                auto point=renderer->GetDisplayPoint();
+                auto interactor=window->GetInteractor();
+                interactor->SetEventInformation(int(point[0]),int(point[1]),1,0);
+                interactor->InvokeEvent(vtkCommand::LeftButtonPressEvent);
+                interactor->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+            };
+            click(0,40);
+            if (m_state!=STATE_PICK_FACE_B) { QCoreApplication::exit(29); return; }
+            click(-30,20);
+            QCoreApplication::exit(m_seams.size()==1 && ui->listWeldSeams->topLevelItemCount()==1 &&
+                std::abs(m_seams.front().length-100)<.01 ? 0 : 30);
+        });
+    }
     updateStatusUI();
     resetMatchCard();
     updateActionStates();
@@ -221,7 +301,8 @@ void dianyun::fitToAvailableScreen()
                                      : QRect(0, 0, 1280, 760);
     const int width = qMin(1600, available.width() - 40);
     const int height = qMin(950, available.height() - 40);
-    resize(qMax(width, 1100), qMax(height, 700));
+    setMinimumSize(1024,600);
+    resize(qMax(width, 1024), qMax(height, 600));
 
     const QRect frame = frameGeometry();
     move(available.center().x() - frame.width() / 2,
@@ -368,9 +449,22 @@ void dianyun::loadHandEyeConfig()
 void dianyun::setupSplitters()
 {
     // 分栏比例依赖窗口真实尺寸，构造期宽度尚未确定，统一放到 showEvent 中应用
+    auto seamActions = new QGridLayout;
+    seamActions->addWidget(ui->btnSeamStart,0,0);
+    seamActions->addWidget(ui->btnSeamReverse,0,1);
+    seamActions->addWidget(ui->btnMapSeam,1,0);
+    seamActions->addWidget(ui->btnCancel,1,1);
+    ui->seamPanelLayout->insertLayout(ui->seamPanelLayout->indexOf(ui->statusCard),seamActions);
+    ui->lblOpsTitle->setText(tr("匹配结果"));
+    ui->hline1->hide();
     ui->workspaceSplitter->setStretchFactor(0, 0);
     ui->workspaceSplitter->setStretchFactor(1, 1);
-    ui->workspaceSplitter->setStretchFactor(2, 0);
+    ui->seamPanel->setMinimumWidth(254);
+    ui->lblSeamEmpty->setWordWrap(true);
+    ui->lblStatus->setWordWrap(true);
+    ui->widget->setMinimumWidth(165);
+    ui->widget_2->setMinimumWidth(165);
+    for(auto group:{ui->groupBox_2,ui->groupBox_3}) group->setMinimumWidth(180);
 
     ui->viewportSplitter->setStretchFactor(0, 1);
     ui->viewportSplitter->setStretchFactor(1, 1);
@@ -391,13 +485,11 @@ void dianyun::setupSplitters()
 
 void dianyun::applyInitialSplitSizes()
 {
-    // 左焊缝栏固定、右操作栏固定，中部视口吃掉剩余宽度
+    // Allocate the remaining space to the two viewports.
     const int wsWidth = ui->workspaceSplitter->width();
     if (wsWidth > 0) {
-        const int sideWidth = qBound(280, 300, qMax(280, wsWidth / 4));
-        const int viewportWidth = qMax(360, wsWidth - sideWidth * 2);
-        ui->workspaceSplitter->setSizes(
-            { sideWidth, viewportWidth, sideWidth });
+        const int sideWidth = qBound(260,wsWidth/4,280);
+        ui->workspaceSplitter->setSizes({sideWidth,wsWidth-sideWidth});
     }
 
     const int vpWidth = ui->viewportSplitter->width();
@@ -407,7 +499,7 @@ void dianyun::applyInitialSplitSizes()
 
     const int msHeight = ui->mainSplitter->height();
     if (msHeight > 0) {
-        const int logHeight = qBound(150, 190, qMax(150, msHeight / 4));
+        const int logHeight = qBound(150, msHeight/5, 180);
         ui->mainSplitter->setSizes(
             { qMax(240, msHeight - logHeight), logHeight });
     }
@@ -431,6 +523,63 @@ void dianyun::setupMenuAndShortcuts()
     QMenu* viewMenu = ui->menuBar->addMenu(QString::fromUtf8("视图"));
     viewMenu->addAction(QString::fromUtf8("视图复位"),
         QKeySequence(Qt::Key_F5), this, &dianyun::on_btnFitView_clicked);
+
+    viewMenu->addAction(tr("聚焦当前工件"),QKeySequence(Qt::Key_F6),this,&dianyun::focusPart);
+    viewMenu->addAction(tr("仅显示三维工作站"),QKeySequence(Qt::Key_F7),this,[this] {
+        ui->viewportSplitter->widget(1)->hide();
+        cell::redraw(m_cadViewer.get());
+    });
+    viewMenu->addAction(tr("恢复双视图"),QKeySequence(Qt::Key_F8),this,[this] {
+        ui->viewportSplitter->widget(1)->show();
+        ui->viewportSplitter->setSizes({1,1});
+        cell::redraw(m_cadViewer.get());
+        cell::redraw(m_scanViewer.get());
+    });
+    auto details=new QDialog(this);
+    details->setObjectName("matchDetails");
+    details->setWindowTitle(tr("匹配结果与数据概况"));
+    auto detailsLayout=new QVBoxLayout(details);
+    ui->opsPanel->setParent(details);
+    detailsLayout->addWidget(ui->opsPanel);
+    matchSummary=new MatchSummary(ui->topBar);
+    ui->topBarLayout->insertWidget(ui->topBarLayout->indexOf(ui->ledRobotWeld)+1,matchSummary);
+    ui->topBarSpacer->changeSize(2,1,QSizePolicy::Expanding,QSizePolicy::Minimum);
+    connect(matchSummary,&QPushButton::clicked,this,[details]{
+        if (QCoreApplication::arguments().contains("--layout-check"))
+            details->setAttribute(Qt::WA_DontShowOnScreen);
+        details->show(); details->raise(); details->activateWindow();
+    });
+    viewMenu->addAction(tr("匹配结果与数据概况"),matchSummary,&QPushButton::click);
+    auto dock = new QDockWidget(tr("操作面板"), this);
+    dock->setAllowedAreas(Qt::LeftDockWidgetArea);
+    dock->setFeatures(QDockWidget::DockWidgetClosable);
+    pages=new OperationPages(dock);
+    dock->setWidget(pages);
+    dock->setMinimumWidth(296);
+    dock->setMaximumWidth(460);
+    addDockWidget(Qt::LeftDockWidgetArea, dock);
+    resizeDocks({dock},{312},Qt::Horizontal);
+    viewMenu->addAction(dock->toggleViewAction());
+    auto section=[&](QString title,QVBoxLayout*& panel) {
+        auto menu=ui->menuBar->addMenu(title);
+        int index=pages->addPage(title==tr("路径规划")?tr("规划"):title,panel);
+        menu->addAction(tr("打开%1页面").arg(title),this,[this,index,dock]{
+            dock->show();
+            pages->setCurrentIndex(index);
+        });
+        return menu;
+    };
+    section(tr("工作站"),stationPanel);
+    auto partMenu=section(tr("工件"),partPanel);
+    auto importModel = fileMenu->actions().first();
+    openPart = importModel;
+    expandPart = partMenu->actions().first();
+    partMenu->addAction(importModel);
+    auto importButton = new QToolButton;
+    importButton->setDefaultAction(importModel);
+    partPanel->addWidget(importButton);
+    planMenu=section(tr("路径规划"),planPanel);
+    simMenu=section(tr("仿真"),playPanel);
 
     QMenu* commMenu = ui->menuBar->addMenu(QString::fromUtf8("通信"));
     m_actCameraConnect = commMenu->addAction(
@@ -627,13 +776,135 @@ void dianyun::on_btnAckAlarm_clicked()
     appendLog(QString::fromUtf8("告警已解除。"));
 }
 
+void dianyun::checkLayout()
+{
+    const QDir dir(QDir::tempPath());
+    QFile out(dir.filePath("layout.txt"));
+    out.open(QIODevice::WriteOnly|QIODevice::Truncate);
+    bool valid=true;
+    auto test=[&](bool pass,QString description) {
+        if (!pass) valid=false;
+        out.write((QString(pass?"OK ":"FAIL ")+description+"\n").toUtf8());
+        out.flush();
+    };
+    auto settle=[] {
+        for(int i=0;i<4;++i) QApplication::processEvents();
+    };
+    auto action=[this](int key) {
+        for(auto a:findChildren<QAction*>())
+            if(a->shortcut()==QKeySequence(key)) {a->trigger();return true;}
+        return false;
+    };
+    test(pages->count()==4 && ui->logTabs->count()==3,"pages");
+    MatchResult m;
+    m.success=true; m.verdict=MatchVerdict::Pass;
+    m.rmse=.32; m.p95Residual=.68; m.normalConsistency=.986; m.overlapRatio=.93;
+    showMatchCard(m);
+    matchSummary->click();
+    settle();
+    auto details=findChild<QDialog*>("matchDetails");
+    test(details && details->isVisible() && ui->lblRmse->isVisible() && ui->lblRmse->text()=="0.320","match details");
+    if (details) details->hide();
+    test(action(Qt::Key_F6),"focus");
+    test(action(Qt::Key_F7) && ui->viewportSplitter->widget(1)->isHidden(),"CAD only");
+    test(action(Qt::Key_F8) && !ui->viewportSplitter->widget(1)->isHidden(),"dual");
+    test(action(Qt::Key_F5),"fit");
+    auto spin=pages->findChild<QDoubleSpinBox*>("joint0");
+    auto xyz=pages->findChild<QDoubleSpinBox*>("tcp0");
+    auto click=[&](QString label) {
+        for(auto b:pages->currentWidget()->findChildren<QPushButton*>())
+            if(b->isVisible() && b->text()==label && b->isEnabled()) { b->click();return true; }
+        return false;
+    };
+    pages->setCurrentIndex(0);
+    spin->setValue(20);
+    test(click("恢复初始姿态") && spin->value()==10,"reset joints");
+    double x=xyz->value();
+    settle();
+    bool jogged=click("X+");
+    test(jogged && xyz->value()>x,QString("TCP jog: %1 to %2").arg(x).arg(xyz->value()));
+    xyz->setValue(x);
+    test(click("预览目标 XYZ") && std::abs(xyz->value()-x)<.05,"TCP target");
+    click("恢复初始姿态");
+    expandPart->trigger();
+    test(pages->currentIndex()==1 && click("调整当前工件") && editor->active,"part");
+    for(auto size:{QSize(1920,1080),QSize(1366,768),QSize(1280,720),QSize(1024,640)}) {
+        resize(size);
+        settle();
+        applyInitialSplitSizes();
+        settle();
+        test(width()==size.width() && height()==size.height(),
+            QString("requested %1x%2 actual %3x%4").arg(size.width()).arg(size.height()).arg(width()).arg(height()));
+        test(matchSummary->width()>=100 && ui->btnFitView->geometry().right()<ui->topBar->width(),
+            QString("summary %1 toolbar %2").arg(matchSummary->width()).arg(ui->topBar->width()));
+        for(int page=0;page<4;++page) {
+            pages->setCurrentIndex(page);
+            settle();
+            auto area=qobject_cast<QScrollArea*>(pages->currentWidget());
+            auto body=area->widget();
+            test(body->width()<=area->viewport()->width(),
+                QString("page %1 body %2x%3 viewport %4x%5").arg(page).arg(body->width()).arg(body->height())
+                   .arg(area->viewport()->width()).arg(area->viewport()->height()));
+            for(auto w:body->findChildren<QWidget*>()) {
+                if(!w->isVisibleTo(body) || !(qobject_cast<QAbstractButton*>(w) ||
+                    qobject_cast<QComboBox*>(w) || qobject_cast<QDoubleSpinBox*>(w) || qobject_cast<QSlider*>(w))) continue;
+                auto bounds=QRect(w->mapTo(body,QPoint()),w->size());
+                if(!body->rect().contains(bounds) || bounds.height()<14 || bounds.width()<20)
+                    test(false,QString("control %1 %2,%3 %4x%5").arg(w->metaObject()->className())
+                       .arg(bounds.x()).arg(bounds.y()).arg(bounds.width()).arg(bounds.height()));
+            }
+            area->verticalScrollBar()->setValue(area->verticalScrollBar()->maximum());
+            settle();
+            test(area->verticalScrollBar()->value()==area->verticalScrollBar()->maximum(),"scroll");
+            area->verticalScrollBar()->setValue(0);
+            if(page==0 || size.width()==1366)
+                grab().save(dir.filePath(QString("layout-%1-%2.png").arg(size.width()).arg(page)));
+        }
+    }
+    pages->setCurrentIndex(1);
+    settle();
+    test(click("X+") && click("撤销") && click("复位") && click("取消") && !editor->active,"part cancel");
+    planMenu->actions().first()->trigger();
+    test(pages->currentIndex()==2,"planning menu");
+    ui->logTabs->setCurrentIndex(2);
+    test(ui->logTabs->currentWidget()->objectName()=="optimizationResults","results");
+    simMenu->actions().first()->trigger();
+    test(pages->currentIndex()==3,"simulation menu");
+    resetMatchCard();
+    pages->setCurrentIndex(0);
+    ui->logTabs->setCurrentIndex(0);
+    resize(1536,864);
+    settle();
+    applyInitialSplitSizes();
+    settle();
+    grab().save(dir.filePath("station.png"));
+    QCoreApplication::exit(valid?0:43);
+}
+
+void dianyun::focusPart()
+{
+    auto actors=m_cadViewer->getCloudActorMap();
+    if(!actors->count("mesh_model")) {
+        appendLog(tr("请先导入工件，再使用 F6 聚焦。"));
+        return;
+    }
+    auto renderer=m_cadViewer->getRenderWindow()->GetRenderers()->GetFirstRenderer();
+    double bounds[6];
+    actors->at("mesh_model").actor->GetBounds(bounds);
+    renderer->ResetCamera(bounds);
+    renderer->ResetCameraClippingRange();
+    cell::redraw(m_cadViewer.get());
+}
+
 void dianyun::on_btnFitView_clicked()
 {
     if (m_cadViewer) {
         m_cadViewer->resetCamera();
+        cell::redraw(m_cadViewer.get());
     }
     if (m_scanViewer) {
         m_scanViewer->resetCamera();
+        cell::redraw(m_scanViewer.get());
     }
     appendLog(QString::fromUtf8("视图已复位。"));
 }
@@ -652,7 +923,7 @@ void dianyun::showMatchCard(const MatchResult& result)
     }
     else {
         verdictText = QString::fromUtf8("质量不足");
-        tone = QStringLiteral("fail");
+        tone = QStringLiteral("warn");
     }
 
     ui->lblVerdict->setText(verdictText);
@@ -664,7 +935,7 @@ void dianyun::showMatchCard(const MatchResult& result)
     ui->lblVerdictDot->setStyleSheet(
         QStringLiteral("color: %1; font-size: 9pt;")
             .arg(tone == QStringLiteral("pass") ? QStringLiteral("#2AC44E")
-                                                : QStringLiteral("#E53935")));
+                                                : tone=="warn"?QStringLiteral("#F57C00"):QStringLiteral("#E53935")));
 
     ui->lblOverlap->setText(result.success
         ? QString::fromUtf8("覆盖 %1%")
@@ -679,6 +950,8 @@ void dianyun::showMatchCard(const MatchResult& result)
               QStringLiteral("%")
         : QStringLiteral("—"));
 
+    matchSummary->showValues(verdictText,ui->lblRmse->text(),ui->lblP95->text(),
+        ui->lblNormalConsistency->text(),ui->lblOverlap->text(),tone);
     if (m_statusMatch) {
         m_statusMatch->setText(QString::fromUtf8("匹配 ") + verdictText);
     }
@@ -697,6 +970,7 @@ void dianyun::resetMatchCard()
     ui->lblRmse->setText(QString::fromUtf8("—"));
     ui->lblP95->setText(QString::fromUtf8("—"));
     ui->lblNormalConsistency->setText(QString::fromUtf8("—"));
+    matchSummary->showValues(tr("未匹配"),"—","—","—","—","none");
     if (m_statusMatch) m_statusMatch->setText(QString::fromUtf8("匹配 —"));
 }
 
@@ -923,6 +1197,7 @@ void dianyun::clearSeams()
         m_visualization.removeSeam(seam);
     }
     m_seams.clear();
+    if (simulation) simulation->sync();
     m_seamCounter = 0;
     if (ui->listWeldSeams) ui->listWeldSeams->clear();
     resetSeamSelection();
@@ -960,6 +1235,7 @@ void dianyun::invalidateMatchResult()
 {
     m_matchRequests.invalidateData();
     m_lastMatchResult = MatchResult();
+    resetMatchCard();
     clearMappedSeamResults();
 }
 
@@ -974,13 +1250,25 @@ void dianyun::updateActionStates()
         m_cameraWorker->isCapturing();
     const bool scanning = m_scanController && m_scanController->isRunning();
     // 采集期间禁止其它数据操作，但相机按钮自身必须保持可点击（用于停止）
+    const bool editing = editor && editor->active;
     const bool dataActionsEnabled =
-        !matchRunning && !cloudLoading && !cameraCapturing;
+        !editing && !matchRunning && !cloudLoading && !cameraCapturing;
     // 扫描期间相机按钮要禁用：此时点它会停掉扫描的持续采集
     const bool cameraButtonEnabled =
         !matchRunning && !cloudLoading && !scanning;
 
-    if (ui->btnOpen) ui->btnOpen->setEnabled(dataActionsEnabled);
+    bool canPlace = dataActionsEnabled && !scanning &&
+        !(m_pathController && m_pathController->isRunning());
+    if (editor) editor->available(canPlace,m_cadModel.isValid());
+    if (simulation) simulation->enable(canPlace);
+    openPart->setEnabled(canPlace);
+    // A preview is visible before it becomes m_cadModel. Allow the user
+    // to confirm that preview from the seam list without bypassing validation.
+    ui->btnNewSeam->setEnabled(true);
+    ui->btnNewSeam->setToolTip(editing ? tr("确认工件布局并新建焊缝") :
+        tr("新建焊缝：按住 Ctrl 在三维视图中单击两个面"));
+    ui->btnDeleteSeam->setEnabled(!editing);
+    if (ui->btnOpen) ui->btnOpen->setEnabled(canPlace);
     if (ui->btnOpen_2) ui->btnOpen_2->setEnabled(dataActionsEnabled);
     if (ui->btnOpenCamera) {
         ui->btnOpenCamera->setEnabled(cameraButtonEnabled);
@@ -1033,7 +1321,7 @@ void dianyun::updateActionStates()
     }
 
     // 扫描要求相机与机械臂都在线且都没有在跑别的任务
-    const bool scanPossible = m_cameraState == DeviceLinkState::Online
+    const bool scanPossible = !editing && m_cameraState == DeviceLinkState::Online
         && m_robotState == DeviceLinkState::Online
         && !matchRunning && !cloudLoading;
     const bool pathRunning = m_pathController && m_pathController->isRunning();
@@ -1043,7 +1331,7 @@ void dianyun::updateActionStates()
     if (m_actScanCancel) m_actScanCancel->setEnabled(scanning);
 
     // 轨迹运动要求：点云在基坐标、标定有效、机械臂空闲
-    const bool motionPossible = m_robotState == DeviceLinkState::Online
+    const bool motionPossible = !editing && m_robotState == DeviceLinkState::Online
         && m_handEyeValid && m_scanCloudFrame == CloudFrame::RobotBase
         && !scanning && !pathRunning && !matchRunning;
     const WeldSeamData* activeSeam = selectedSeam();
@@ -1067,11 +1355,13 @@ void dianyun::updateActionStates()
 void dianyun::mouseEventOccurred(
     const pcl::visualization::MouseEvent& event, void*)
 {
+    if (editor && editor->active && !editor->picking()) return;
+    const auto& target = editor && editor->active && editor->replacing ? editor->pending : m_cadModel;
     if (event.getType() !=
         pcl::visualization::MouseEvent::MouseButtonPress ||
         event.getButton() != pcl::visualization::MouseEvent::LeftButton ||
-        !(event.getKeyboardModifiers() & 2) ||
-        !m_cadViewer || m_cadModel.cellToFaceMap.empty()) {
+        !(event.getKeyboardModifiers() & pcl::visualization::KeyboardEvent::Ctrl) ||
+        !m_cadViewer || target.cellToFaceMap.empty()) {
         return;
     }
 
@@ -1081,10 +1371,16 @@ void dianyun::mouseEventOccurred(
 
     auto picker = vtkSmartPointer<vtkCellPicker>::New();
     picker->SetTolerance(0.001);
+    auto clouds = m_cadViewer->getCloudActorMap();
+    if (!clouds->count("mesh_model")) return;
+    picker->PickFromListOn();
+    picker->AddPickList(clouds->at("mesh_model").actor);
     vtkRenderer* renderer = m_cadViewer->getRenderWindow()
         ->GetRenderers()->GetFirstRenderer();
     if (!renderer || picker->Pick(
         event.getX(), event.getY(), 0, renderer) == 0) {
+        if (m_state == STATE_PICK_FACE_A || m_state == STATE_PICK_FACE_B)
+            setStatusText(tr("未选中工件，请按住 Ctrl 单击工件表面"), AlarmLevel::Warning);
         if (m_state == STATE_PICK_SEAM_START) {
             appendLog(QString::fromUtf8(
                 "未命中任何模型表面，请按住 Ctrl 单击焊缝所在位置。"),
@@ -1095,9 +1391,9 @@ void dianyun::mouseEventOccurred(
 
     const vtkIdType cellId = picker->GetCellId();
     if (m_state == STATE_PICK_SEAM_START) {
-        // 焊缝管道不可拾取，单击命中的是 CAD 网格，直接取其世界坐标。
+        // 选点转回未调姿的 CAD 局部坐标。
         double position[3];
-        picker->GetPickPosition(position);
+        picker->GetMapperPosition(position);
         applySeamStart(Eigen::Vector3f(
             static_cast<float>(position[0]),
             static_cast<float>(position[1]),
@@ -1106,15 +1402,17 @@ void dianyun::mouseEventOccurred(
     }
 
     if (cellId < 0 || static_cast<size_t>(cellId) >=
-        m_cadModel.cellToFaceMap.size()) {
+        target.cellToFaceMap.size()) {
         return;
     }
 
-    const int faceId = m_cadModel.cellToFaceMap[static_cast<size_t>(cellId)];
+    const int faceId = target.cellToFaceMap[static_cast<size_t>(cellId)];
+    if (editor && editor->picking()) { editor->choose(faceId); return; }
     if (m_state == STATE_PICK_FACE_A) {
         m_selectedFaceA = faceId;
         m_visualization.highlightFace(
             m_cadModel, faceId, "highlight_A");
+        placeActors();
         m_state = STATE_PICK_FACE_B;
         updateStatusUI();
         return;
@@ -1130,6 +1428,7 @@ void dianyun::mouseEventOccurred(
         m_selectedFaceB = faceId;
         m_visualization.highlightFace(
             m_cadModel, faceId, "highlight_B");
+        placeActors();
         createSelectedSeam();
     }
 }
@@ -1162,7 +1461,9 @@ void dianyun::createSelectedSeam()
     seam.faceB = m_selectedFaceB;
     m_seamCounter = nextIndex;
     m_visualization.showSeam(seam);
+    placeActors();
     m_seams.push_back(seam);
+    if (simulation) simulation->sync();
     if (ui->listWeldSeams) {
         auto* item = new QTreeWidgetItem;
         item->setText(0, seam.name);
@@ -1206,13 +1507,7 @@ void dianyun::on_btnOpen_clicked()
         return;
     }
 
-    clearSeams();
-    m_cadModel = std::move(loadedModel);
-    invalidateMatchResult();
-    m_visualization.showCadModel(m_cadModel);
-    appendLog(QString::fromUtf8("三维模型导入成功，CAD采样点数：") +
-        QString::number(m_cadModel.sampleCloud->size()), LogLevel::Success);
-    refreshDataSummary();
+    beginPlacement(loadedModel,true);
 }
 
 void dianyun::on_btnOpen_2_clicked()
@@ -1276,7 +1571,24 @@ void dianyun::onPointCloudLoadBusyChanged(bool busy)
 
 void dianyun::on_btnNewSeam_clicked()
 {
+    if (editor && editor->active) {
+        const QString reason = editor->blockingReason();
+        if (!reason.isEmpty()) {
+            expandPart->trigger();
+            setStatusText(tr("请先调整工件：") + reason, AlarmLevel::Warning);
+            appendLog(tr("无法新建焊缝：") + reason, LogLevel::Warning);
+            return;
+        }
+        const QString message = editor->replacing && m_cadModel.isValid()
+            ? tr("确认替换工件并开始选面？原工件的焊缝和配准结果将被清除。")
+            : tr("确认当前工件布局并开始选择焊缝面？确认后需要重新配准。");
+        if (QMessageBox::question(this,tr("新建焊缝"),message,
+            QMessageBox::Yes | QMessageBox::Cancel,QMessageBox::Cancel) != QMessageBox::Yes) return;
+        editor->end(true);
+        if (editor->active) return;
+    }
     if (!m_cadModel.isValid()) {
+        setStatusText(tr("请先导入三维模型"), AlarmLevel::Warning);
         appendLog(QString::fromUtf8("请先导入三维模型。"));
         return;
     }
@@ -1402,10 +1714,12 @@ void dianyun::replaceSeamGeometry(
     m_mappedSeams.erase(seamId);
 
     *seam = updated;
+    if (simulation) simulation->sync();
     m_visualization.showSeam(*seam);
+    placeActors();
     m_visualization.removeSeamStart(seam->id, true);
     if (seam->hasStart) {
-        m_visualization.showSeamStart(*seam, false);
+        showLocalStart(*seam);
     }
     else {
         m_visualization.removeSeamStart(seam->id, false);
@@ -1472,6 +1786,7 @@ void dianyun::on_btnDeleteSeam_clicked()
             return candidate.id == seamId;
         });
     if (seam != m_seams.end()) m_seams.erase(seam);
+    if (simulation) simulation->sync();
     delete ui->listWeldSeams->takeTopLevelItem(row);
     appendLog(QString::fromUtf8("已删除焊缝：") + name);
     refreshDataSummary();
@@ -1517,6 +1832,11 @@ void dianyun::updatePCLWindow()
 void dianyun::resizeEvent(QResizeEvent* event)
 {
     QMainWindow::resizeEvent(event);
+    if (!ui || !ui->topBar) return;
+    const bool compact=width()<1190;
+    for(auto b:{ui->btnOpen,ui->btnOpen_2,ui->btnOpen_3,ui->btnOpenCamera,ui->btnRobotWeld,ui->btnFitView}) {
+        if (!b->icon().isNull()) b->setToolButtonStyle(compact?Qt::ToolButtonIconOnly:Qt::ToolButtonTextUnderIcon);
+    }
 }
 
 void dianyun::showEvent(QShowEvent* event)
@@ -2456,6 +2776,7 @@ void dianyun::onReloadCalibration()
 
 void dianyun::on_btnOpen_3_clicked()
 {
+    if (editor && editor->active) return;
     if (m_reportProgressiveRender) {
         appendLog(QString::fromUtf8("完整点云仍在分批显示，请稍候。"));
         return;
@@ -2578,4 +2899,231 @@ void dianyun::onMatchFinished(quint64 requestId, MatchResult result)
 
     m_visualization.showAlignedCad(
         m_cadModel.sampleCloud, result.T_final);
+}
+
+void dianyun::showLocalStart(const WeldSeamData& seam)
+{
+    WeldSeamData displayed;
+    QString error;
+    if (m_weldSeamService.mapSeam(seam,editor->pose().matrix().cast<float>(),displayed,error)) {
+        displayed.id = seam.id;
+        m_visualization.showSeamStart(displayed,false);
+    }
+}
+
+void dianyun::placeActors(bool invalid)
+{
+    auto clouds = m_cadViewer->getCloudActorMap();
+    for (auto key : {"mesh_model","highlight_A","highlight_B"}) {
+        if (!clouds->count(key)) continue;
+        auto actor = clouds->at(key).actor;
+        cell::place(actor,editor->pose());
+        if (std::string(key) == "mesh_model")
+            actor->GetProperty()->SetColor(invalid ? 1 : .8, invalid ? .18 : .8, invalid ? .12 : .8);
+        else actor->PickableOff();
+    }
+    for (auto& entry : *m_cadViewer->getShapeActorMap()) {
+        if (entry.first.find("seam_tube_") == 0)
+            if (auto actor = vtkProp3D::SafeDownCast(entry.second)) cell::place(actor,editor->pose());
+    }
+    m_cadViewer->getRenderWindow()->GetRenderers()->GetFirstRenderer()->ResetCameraClippingRange();
+    cell::redraw(m_cadViewer.get());
+}
+
+void dianyun::beginPlacement(const CadModelData& model,bool replace)
+{
+    if (editor->active || !openPart->isEnabled()) return;
+    if (simulation) simulation->clear();
+    resetSeamSelection();
+    if (replace) {
+        for (const auto& seam : m_seams) {
+            m_visualization.removeSeamStart(seam.id,false);
+            auto actors = m_cadViewer->getShapeActorMap();
+            auto item = actors->find("seam_tube_"+seam.id);
+            if (item != actors->end()) item->second->VisibilityOff();
+        }
+        m_visualization.showCadModel(model);
+    }
+    expandPart->trigger();
+    editor->begin(model,replace);
+    setStatusText(tr("工件预览 · 点击 + 可确认并新建焊缝"), AlarmLevel::Warning);
+    updateActionStates();
+}
+
+void dianyun::setupPlacement()
+{
+    auto renderer = m_cadViewer->getRenderWindow()->GetRenderers()->GetFirstRenderer();
+    editor = new cell::Editor(partPanel,ui->widget->layout()->itemAt(0)->widget(),renderer);
+    editor->editCurrent = [this]{beginPlacement(m_cadModel,false);};
+    editor->preview = [this,lastFace = -1](const cell::Layout& layout,bool invalid) mutable {
+        auto clouds = m_cadViewer->getCloudActorMap();
+        if (lastFace != layout.face || (layout.face >= 0 && !clouds->count("highlight_A"))) {
+            m_visualization.clearFaceHighlights();
+            if (layout.face >= 0)
+                m_visualization.highlightFace(editor->replacing ? editor->pending : m_cadModel,
+                                              layout.face,"highlight_A");
+            lastFace = layout.face;
+        }
+        placeActors(invalid);
+        if (!editor->replacing)
+            for (const auto& seam : m_seams) if (seam.hasStart) showLocalStart(seam);
+    };
+    editor->finish = [this](bool accept) {
+        m_visualization.clearFaceHighlights();
+        if (editor->replacing) {
+            if (accept) {
+                clearSeams();
+                m_cadModel = std::move(editor->pending);
+            } else {
+                m_cadViewer->removePolygonMesh("mesh_model");
+                if (m_cadModel.isValid()) m_visualization.showCadModel(m_cadModel);
+                for (auto& item : *m_cadViewer->getShapeActorMap())
+                    if (item.first.find("seam_tube_") == 0) item.second->VisibilityOn();
+            }
+        }
+        if (accept) {
+            invalidateMatchResult();
+            resetMatchCard();
+            m_scanViewer->removePointCloud("cad_aligned");
+            for (const auto& seam : m_seams) syncSeamRowMapping(seam.id);
+            appendLog(tr("工件布局已确认，原配准及焊缝映射已清除。"));
+        }
+        placeActors();
+        for (const auto& seam : m_seams) if (seam.hasStart) showLocalStart(seam);
+        refreshDataSummary();
+        updateActionStates();
+        updateStatusUI();
+    };
+    if (QCoreApplication::arguments().contains("--offline-check"))
+        QCoreApplication::instance()->setProperty("placementCheck",checkPlacement());
+}
+
+// Regression fixture: SolidWorks plate with a straight, circular and spline rib.
+void dianyun::runWeldFixture()
+{
+    auto args=QCoreApplication::arguments();
+    const auto file=args.value(args.indexOf("--weld-fixture")+1);
+    auto log=[](QString s) {
+        QFile out(QDir::tempPath()+"/dianyun-fixture.log");
+        if (out.open(QIODevice::WriteOnly|QIODevice::Append)) out.write(s.toUtf8()+"\n");
+    };
+    QString error;
+    CadModelData model;
+    log("STEP "+file);
+    if (!m_stepModelLoader.load(file,model,error)) {
+        log(error); QCoreApplication::exit(31); return;
+    }
+    cell::Placement fixture;
+    fixture.read(model);
+    auto size=fixture.bounds(cell::Pose::Identity()).sizes().eval();
+    const double scale=size.x()/150.;
+    if (scale<=0 || (size-scale*cell::Vec(150,100,40)).norm()>.05) {
+        log("unexpected fixture dimensions"); QCoreApplication::exit(40);return;
+    }
+    log(QString("dimensions %1 x %2 x %3 mm").arg(size.x()).arg(size.y()).arg(size.z()));
+    beginPlacement(model,true);
+    auto window=m_cadViewer->getRenderWindow();
+    auto renderer=window->GetRenderers()->GetFirstRenderer();
+    auto click=[&](double x,double y,double z) {
+        renderer->SetWorldPoint(200+scale*x,scale*y,scale*z,1);
+        renderer->WorldToDisplay();
+        auto pos=renderer->GetDisplayPoint();
+        auto input=window->GetInteractor();
+        input->SetEventInformation(qRound(pos[0]),qRound(pos[1]),1,0);
+        input->InvokeEvent(vtkCommand::LeftButtonPressEvent);
+        input->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+    };
+    auto cases=qEnvironmentVariable("DIANYUN_CASES","S");
+    for (auto which:cases) {
+        if (editor->active) {
+            QTimer::singleShot(35,this,[this] {
+                if (auto box=findChild<QMessageBox*>()) box->button(QMessageBox::Yes)->click();
+            });
+        }
+        ui->btnNewSeam->click();
+        if (m_state!=STATE_PICK_FACE_A) {log("new seam failed");QCoreApplication::exit(32);return;}
+        bool front=which=='S';
+        m_cadViewer->setCameraPosition(200,(front?-225:225)*scale,230*scale,200,0,20*scale,0,0,1);
+        renderer->ResetCameraClippingRange();
+        window->Render();
+        if (front) click(0,-32,10);
+        else if (which=='C') click(-37.5,45,10);
+        else click(40,42,10);
+        if (m_state!=STATE_PICK_FACE_B) {log("first pick failed");QCoreApplication::exit(33);return;}
+        int before=int(m_seams.size());
+        if (front) click(0,-10,25);
+        else if (which=='C') click(-37.5,37.5,25);
+        else click(40,18,25);
+        if (int(m_seams.size())!=before+1) {log("second pick failed");QCoreApplication::exit(34);return;}
+        const auto& seam=m_seams.back();
+        const double expected=scale*(which=='S'?140.:which=='C'?117.80972451:96.9158);
+        if (std::abs(seam.length-expected)>.1) {
+            log(QString("unexpected length %1 vs %2").arg(seam.length).arg(expected));
+            QCoreApplication::exit(41);return;
+        }
+        log(QString("%1 A%2 B%3 %4 mm").arg(which).arg(seam.faceA+1).arg(seam.faceB+1).arg(seam.length));
+    }
+    planMenu->actions().first()->trigger();
+    if (pages->currentIndex()!=2) { QCoreApplication::exit(44);return; }
+    simulation->runFixture(log);
+}
+
+bool dianyun::checkPlacement()
+{
+    using namespace cell;
+    if (ui->btnMapSeam->parentWidget()!=ui->seamPanel ||
+        ui->btnSeamReverse->parentWidget()!=ui->seamPanel) return false;
+    QTemporaryDir dir;
+    QString file = dir.filePath("box.step"), error;
+    STEPControl_Writer writer;
+    if (!dir.isValid() || writer.Transfer(BRepPrimAPI_MakeBox(100,60,40).Shape(),STEPControl_AsIs)
+        != IFSelect_RetDone || writer.Write(file.toUtf8().constData()) != IFSelect_RetDone) return false;
+    CadModelData box;
+    if (!m_stepModelLoader.load(file,box,error)) return false;
+    Placement g;
+    g.read(box);
+    Vec preset(200,0,0);
+    auto l = g.automatic(preset);
+    if (g.planes.size()!=6 || !g.bounds(l.pose).center().isApprox(Vec(200,0,20),.00001)) return false;
+    auto flip = g.align(g.planes[2],preset);
+    if (std::abs(g.bounds(flip.pose).center().z()-30)>.001) return false;
+    for (auto delta : {Vec(700,0,0),Vec(0,0,-1),Vec(-750,0,0)}) {
+        auto t = l.pose;
+        t.pretranslate(delta);
+        if (Placement::problem(g.bounds(t)).isEmpty()) return false;
+    }
+    beginPlacement(box,true);
+    if (!editor->active) return false;
+    editor->end(false);
+    if (m_cadModel.isValid()) return false;
+    beginPlacement(box,true);
+    editor->end(true);
+    if (!m_cadModel.isValid()) return false;
+    m_selectedFaceA = g.planes[0].id;
+    m_selectedFaceB = g.planes[2].id;
+    createSelectedSeam();
+    if (m_seams.size()!=1) return false;
+    auto local = m_seams.front().points->front();
+    auto key = "seam_tube_" + m_seams.front().id;
+    auto shapes = m_cadViewer->getShapeActorMap();
+    if (!shapes->count(key)) return false;
+    auto tube = vtkProp3D::SafeDownCast(shapes->at(key));
+    if (!tube) return false;
+    beginPlacement(m_cadModel,false);
+    if (!editor->checkControls() || std::abs(tube->GetMatrix()->GetElement(0,3)-175)>.001)
+        return false;
+    editor->end(true);
+    beginPlacement(box,true);
+    if (tube->GetVisibility()) return false;
+    editor->end(false);
+    if (!tube->GetVisibility() || m_seams.size()!=1 ||
+        !m_seams.front().points->front().getVector3fMap().isApprox(local.getVector3fMap())) return false;
+    beginPlacement(m_cadModel,false);
+    editor->choose(g.planes[2].id);
+    editor->end(false);
+    auto clouds = m_cadViewer->getCloudActorMap();
+    return clouds->count("station_table") && clouds->count("mesh_model") &&
+        !clouds->count("highlight_A") && !editor->active &&
+        std::abs(tube->GetMatrix()->GetElement(0,3)-175)<.001 &&
+        std::abs(g.bounds(editor->pose()).center().z()-20)<.001;
 }

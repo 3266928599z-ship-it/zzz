@@ -360,8 +360,10 @@ bool sameSegment(
 
 }
 
+#include "RouteSearchTests.h"
 int main()
 {
+    if (!checkRouteSearch()) return fail("GTSP / DP / NSGA-II route checks failed");
     if (const int scanResult = checkScanSession()) return scanResult;
     if (const int poseResult = checkPoseMath()) return poseResult;
     if (const int planResult = checkWeldPathPlanner()) return planResult;

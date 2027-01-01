@@ -147,7 +147,10 @@
     <QtRcc Include="dianyun.qrc" />
     <QtUic Include="dianyun.ui" />
     <QtMoc Include="dianyun.h" />
-    <ClCompile Include="dianyun.cpp" />
+    <ClCompile Include="dianyun.cpp">
+      <!-- MSVC 19.44 C1001 with Eigen in this translation unit under /GL. -->
+      <WholeProgramOptimization Condition="'$(Configuration)'=='Release'">false</WholeProgramOptimization>
+    </ClCompile>
     <ClCompile Include="HikCameraWorker.cpp" />
     <ClCompile Include="ScanSession.cpp" />
     <ClCompile Include="ScanController.cpp" />
@@ -170,6 +173,13 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="QRoundLed.h" />
+    <ClInclude Include="OfflineSimulation.h" />
+    <ClInclude Include="OfflinePath.h" />
+    <ClInclude Include="RouteSearch.h" />
+    <ClInclude Include="WeldRouteOptimizer.h" />
+    <ClInclude Include="WorkpiecePlacement.h" />
+    <ClInclude Include="WorkspaceUi.h" />
+    <ClInclude Include="Workcell.h" />
     <ClInclude Include="AppTypes.h" />
     <ClInclude Include="CameraCaptureState.h" />
     <ClInclude Include="ScanTypes.h" />

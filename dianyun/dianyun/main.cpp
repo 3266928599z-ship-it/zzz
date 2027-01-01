@@ -101,6 +101,13 @@ int main(int argc, char* argv[])
     qRegisterMetaType<Eigen::Matrix4f>("Eigen::Matrix4f");
 
     dianyun w;
+    if (a.arguments().contains("--offline-check")) {
+        if (!a.property("stationCheck").toBool()) return 21;
+        if (!a.property("placementCheck").toBool()) return 22;
+        if (!a.property("pathCheck").toBool()) return 23;
+        if (!a.arguments().contains("--render-check") && !a.arguments().contains("--layout-check")) return 0;
+        w.setAttribute(Qt::WA_DontShowOnScreen);
+    }
     w.show();
     return a.exec();
 }

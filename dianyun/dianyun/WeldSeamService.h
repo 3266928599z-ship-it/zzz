@@ -38,6 +38,9 @@ public:
 
     // 按焊接顺序取出焊缝折线顶点（闭合焊缝首尾点重复）。
     // 焊缝必须是单条连通链，多段不连通时拒绝，避免在段间空中直线穿越。
+    // Offline only. Keep independent chains separated by non-welding transfers.
+    static std::vector<std::vector<Eigen::Vector3f>> offlineChains(const WeldSeamData& seam);
+
     bool orderedPath(
         const WeldSeamData& seam,
         std::vector<Eigen::Vector3f>& path,

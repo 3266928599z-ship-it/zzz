@@ -39,7 +39,10 @@
 #include <vector>
 
 namespace Ui { class dianyunClass; }
+class OperationPages;
+class MatchSummary;
 
+namespace cell { class Editor; class Workcell; class Simulation; }
 class dianyun : public QMainWindow
 {
     Q_OBJECT
@@ -148,6 +151,21 @@ private:
     WeldSeamService m_weldSeamService;
     VisualizationManager m_visualization;
 
+    class QVBoxLayout* stationPanel = nullptr;
+    class QVBoxLayout* partPanel = nullptr;
+    cell::Workcell* station = nullptr;
+    cell::Simulation* simulation = nullptr;
+    QVBoxLayout *planPanel = nullptr, *playPanel = nullptr;
+    QMenu *planMenu = nullptr, *simMenu = nullptr;
+    cell::Editor* editor = nullptr;
+    QAction* openPart = nullptr;
+    QAction* expandPart = nullptr;
+    void setupPlacement();
+    void beginPlacement(const CadModelData& model, bool replace);
+    void placeActors(bool invalid = false);
+    void showLocalStart(const WeldSeamData& seam);
+    bool checkPlacement();
+    void runWeldFixture();
     CadModelData m_cadModel;
     CloudRGB::Ptr m_scanCloud = CloudRGB::Ptr(new CloudRGB());
     // 只有 RobotBase 点云上的匹配/焊缝结果才能下发给机械臂
@@ -209,6 +227,10 @@ private:
     void runSelectedSeam(bool dryRun);
     bool robotMotionAllowed();
     void applyInitialSplitSizes();
+    OperationPages* pages=nullptr;
+    MatchSummary* matchSummary=nullptr;
+    void focusPart();
+    void checkLayout();
     void setupMenuAndShortcuts();
     void initStatusBar();
 

@@ -351,6 +351,17 @@ bool WeldSeamService::setStartAt(
     return true;
 }
 
+std::vector<std::vector<Eigen::Vector3f>> WeldSeamService::offlineChains(const WeldSeamData& seam)
+{
+    std::vector<std::vector<Eigen::Vector3f>> result;
+    if (seam.segments.empty()) return result;
+    for (const auto& seg : seam.segments)
+        if (!seg.start.allFinite() || !seg.end.allFinite()) return {};
+    for (auto& chain : buildChains(seam.segments, connectionTolerance(seam.segments)))
+        if (chain.path.size() >= 2) result.push_back(std::move(chain.path));
+    return result;
+}
+
 bool WeldSeamService::orderedPath(
     const WeldSeamData& seam,
     std::vector<Eigen::Vector3f>& path,

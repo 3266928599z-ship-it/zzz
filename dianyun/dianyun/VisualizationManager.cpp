@@ -76,13 +76,11 @@ void VisualizationManager::showCadModel(const CadModelData& model)
         std::isfinite(model.diagonal) && model.diagonal > 0.0
         ? model.diagonal
         : 0.0;
-    m_cadViewer->removeAllPointClouds();
-    m_cadViewer->removeAllShapes();
+    m_cadViewer->removePolygonMesh("mesh_model");
     m_cadViewer->addPolygonMesh(*model.mesh, "mesh_model");
     m_cadViewer->setPointCloudRenderingProperties(
         pcl::visualization::PCL_VISUALIZER_COLOR, 0.8, 0.8, 0.8, "mesh_model");
-    m_cadViewer->addCoordinateSystem(coordinateScale(model.diagonal));
-    m_cadViewer->resetCamera();
+    // Station camera is reset explicitly via F5.
 }
 
 void VisualizationManager::resetProgressiveScanState()
